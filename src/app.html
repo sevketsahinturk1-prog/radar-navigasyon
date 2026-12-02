@@ -241,15 +241,20 @@ async function getJSON(url,opt={},ms=20000){
 function trFold(s){return String(s).toLocaleLowerCase('tr-TR').replace(/[’'`]/g,' ').replace(/\s+/g,' ').trim()}
 function queryVariants(q){
   const v=[q.trim()];
-  // Türkçe ekleri sadeleştir: "Yenibosna'daki" / "yenibosnadaki" -> "yenibosna"
-  const s=q.replace(/['’]?(?:n?daki|n?deki|n?taki|n?teki)(?=\s|$)/gi,'').replace(/['’](?:da|de|ta|te|ya|ye|a|e|ı|i|u|ü|nın|nin|nun|nün)(?=\s|$)/gi,'').replace(/\s+/g,' ').trim();
+  // Türkçe ekleri sadeleştir: "Yenibosna'daki" -> "Yenibosna", "tesisini" -> "tesisi", "camiyi" -> "cami"
+  let s=q.replace(/['’]?(?:n?daki|n?deki|n?taki|n?teki)(?=\s|$)/gi,'')
+    .replace(/['’](?:da|de|ta|te|ya|ye|yı|yi|a|e|ı|i|u|ü|nı|ni|nu|nü|nın|nin|nun|nün)(?=\s|$)/gi,'')
+    .replace(/([sS][ıiuü])n[ıiuü](?=\s|$)/g,'$1')
+    .replace(/([aeıioöuü])y[ıiuü](?=\s|$)/g,'$1')
+    .replace(/\s+/g,' ').trim();
   if(s&&s!==v[0])v.push(s);
   const w=s.split(' ');
+  if(w.length>=2)v.push(w.slice(0,-1).join(' '));// son kelimeyi at ("metin oktay testisini" -> "metin oktay")
   if(w.length>=3)v.push(w[0]+w[1]+' '+w.slice(2).join(' '));// "yeni bosna" -> "yenibosna"
   if(w.length>2)v.push(w.slice(1).join(' '));// ilk kelimeyi (semt) at
   if(w.length>2)v.push(w.slice(-2).join(' '));
   if(w.length>3)v.push(w.slice(-3).join(' '));
-  return [...new Set(v)];
+  return [...new Set(v)].filter(x=>x.length>=3);
 }
 async function nominatimSearch(q,limit){
   let bias='';if(S.pos)bias=`&viewbox=${S.pos[1]-0.6},${S.pos[0]+0.6},${S.pos[1]+0.6},${S.pos[0]-0.6}`;
@@ -269,7 +274,7 @@ async function geocode(q,limit){
     for(const x of [...(a.value||[]),...(b.value||[])]){
       if(!out.some(y=>Math.abs(y.lat-x.lat)<0.0005&&Math.abs(y.lon-x.lon)<0.0005))out.push(x);
     }
-    if(out.length)break;
+    if(out.length>=3)break;
   }
   if(!out.length&&failed>=2)throw new Error('arama servisine ulaşılamadı');
   return out.slice(0,Math.max(limit,6));

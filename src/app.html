@@ -96,6 +96,9 @@ body.hud .alert,body.hud .next{font-size:22px}
 #status li.ok i{background:var(--fast)}
 #status li.bad i{background:var(--danger)}
 #startBtn{width:100%;min-height:56px;font-size:18px}
+.help{font-size:14px;line-height:1.5;background:var(--bg);border-radius:10px;padding:10px 12px}
+.help ol{margin:4px 0 0;padding-left:20px}
+.ovbox{max-height:calc(100% - 20px);overflow:auto}
 #statusChip{position:absolute;z-index:1000;left:12px;top:calc(env(safe-area-inset-top,0px) + 10px);font-size:12px;background:#000a;color:#fff;padding:6px 10px;border-radius:20px;display:none}
 body.driving #statusChip{display:block}
 .leaflet-control-attribution{font-size:10px}
@@ -130,6 +133,11 @@ body.driving #statusChip{display:block}
     </ul>
     <button class="go" id="startBtn">🔊 Dokun ve başla</button>
     <p class="ovsub" id="ovHint"></p>
+    <div id="locHelp" hidden>
+      <button id="locRetry" style="width:100%;margin-bottom:10px">📍 Konumu tekrar dene</button>
+      <div class="help" id="helpText"></div>
+      <button id="locSkip" style="width:100%;margin-top:10px">Konumsuz devam et (adres yazarak)</button>
+    </div>
   </div>
 </div>
 
@@ -230,10 +238,41 @@ async function getJSON(url,opt={},ms=20000){
   try{const r=await fetch(url,{...opt,signal:c.signal});if(!r.ok)throw new Error('HTTP '+r.status);return await r.json()}
   finally{clearTimeout(t)}
 }
+function trFold(s){return String(s).toLocaleLowerCase('tr-TR').replace(/[’'`]/g,' ').replace(/\s+/g,' ').trim()}
+function queryVariants(q){
+  const v=[q.trim()];
+  // Türkçe ekleri sadeleştir: "Yenibosna'daki" / "yenibosnadaki" -> "yenibosna"
+  const s=q.replace(/['’]?(?:n?daki|n?deki|n?taki|n?teki)(?=\s|$)/gi,'').replace(/['’](?:da|de|ta|te|ya|ye|a|e|ı|i|u|ü|nın|nin|nun|nün)(?=\s|$)/gi,'').replace(/\s+/g,' ').trim();
+  if(s&&s!==v[0])v.push(s);
+  const w=s.split(' ');
+  if(w.length>=3)v.push(w[0]+w[1]+' '+w.slice(2).join(' '));// "yeni bosna" -> "yenibosna"
+  if(w.length>2)v.push(w.slice(1).join(' '));// ilk kelimeyi (semt) at
+  if(w.length>2)v.push(w.slice(-2).join(' '));
+  if(w.length>3)v.push(w.slice(-3).join(' '));
+  return [...new Set(v)];
+}
+async function nominatimSearch(q,limit){
+  let bias='';if(S.pos)bias=`&viewbox=${S.pos[1]-0.6},${S.pos[0]+0.6},${S.pos[1]+0.6},${S.pos[0]-0.6}`;
+  const r=await getJSON(`${NOMINATIM}/search?format=json&countrycodes=tr&limit=${limit}&accept-language=tr${bias}&q=${encodeURIComponent(q)}`,{},9000);
+  return Array.isArray(r)?r.map(x=>({lat:+x.lat,lon:+x.lon,display_name:x.display_name})):[];
+}
+async function photonSearch(q,limit){
+  let bias='';if(S.pos)bias=`&lat=${S.pos[0]}&lon=${S.pos[1]}`;
+  const r=await getJSON(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=${limit}&bbox=25.6,35.8,44.9,42.2${bias}`,{},9000);
+  return (r.features||[]).filter(f=>!f.properties||!f.properties.countrycode||f.properties.countrycode==='TR').map(f=>{const pr=f.properties||{};return {lat:f.geometry.coordinates[1],lon:f.geometry.coordinates[0],display_name:[pr.name,pr.street,pr.district||pr.locality,pr.city||pr.county,pr.state].filter(Boolean).filter((x,i,a)=>a.indexOf(x)===i).join(', ')||'Konum'}});
+}
 async function geocode(q,limit){
-  try{const r=await getJSON(`${NOMINATIM}/search?format=json&countrycodes=tr&limit=${limit}&accept-language=tr&q=${encodeURIComponent(q)}`,{},10000);if(Array.isArray(r))return r}catch(e){}
-  const r=await getJSON(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=${limit}&lang=default&bbox=25.6,35.8,44.9,42.2`,{},10000);
-  return (r.features||[]).map(f=>{const pr=f.properties||{};return {lat:f.geometry.coordinates[1],lon:f.geometry.coordinates[0],display_name:[pr.name,pr.street,pr.district,pr.city,pr.state].filter(Boolean).join(', ')||'Konum'}});
+  let out=[],failed=0;
+  for(const v of queryVariants(q)){
+    const [a,b]=await Promise.allSettled([nominatimSearch(v,limit),photonSearch(v,limit)]);
+    if(a.status==='rejected')failed++;if(b.status==='rejected')failed++;
+    for(const x of [...(a.value||[]),...(b.value||[])]){
+      if(!out.some(y=>Math.abs(y.lat-x.lat)<0.0005&&Math.abs(y.lon-x.lon)<0.0005))out.push(x);
+    }
+    if(out.length)break;
+  }
+  if(!out.length&&failed>=2)throw new Error('arama servisine ulaşılamadı');
+  return out.slice(0,Math.max(limit,6));
 }
 async function overpass(q,ms=45000){
   let last;
@@ -311,7 +350,7 @@ function setupSearch(boxId,key){
       try{
         const res=await geocode(q,5);
         if(my!==seq)return;
-        if(!res.length){list.innerHTML='<div>Sonuç bulunamadı</div>';list.hidden=false;return}
+        if(!res.length){list.innerHTML='<div>Bulunamadı. Daha kısa yazmayı deneyin (ör. "Kültür Üniversitesi") veya haritada hedefe dokunun.</div>';list.hidden=false;return}
         list.innerHTML=res.map((r,i)=>`<div data-i="${i}">${esc(r.display_name)}</div>`).join('');list.hidden=false;
         list.querySelectorAll('[data-i]').forEach(d=>d.onclick=()=>{const r=res[+d.dataset.i];S[key]={lat:+r.lat,lng:+r.lon,name:r.display_name.split(',').slice(0,2).join(',')};inp.value=S[key].name;list.hidden=true;if(key==='to')findRoute()});
       }catch(e){if(my===seq){list.innerHTML='<div>Arama yapılamadı, internet bağlantınızı kontrol edin</div>';list.hidden=false}}
@@ -726,13 +765,26 @@ function locStatus(){
   if(!('geolocation' in navigator)){setStatus('loc','bad','Bu tarayıcı konum desteklemiyor. Chrome veya Safari ile açın.');return}
   if(!window.isSecureContext){setStatus('loc','bad','Konum için sayfa https:// adresinden açılmalı (şu an: '+location.protocol+').')}
   navigator.geolocation.getCurrentPosition(p=>{
-      S.pos=[p.coords.latitude,p.coords.longitude];setStatus('loc','ok','Konum: bulundu');
+      S.pos=[p.coords.latitude,p.coords.longitude];setStatus('loc','ok','Konum: bulundu');$('locHelp').hidden=true;$('startBtn').hidden=false;
       if(!S.driving){map.setView(S.pos,15);startDrive(true,false)}
     },e=>{
       const m=e.code===1?'Konum izni verilmedi. Tarayıcı ayarlarından bu siteye konum izni verip sayfayı yenileyin.':e.code===3?'Konum bulunamadı, GPS’i açın ve açık alana çıkın.':'Konum alınamadı, GPS açık mı?';
-      setStatus('loc','bad',m);$('ovHint').textContent='Konum olmadan da hedef yazıp rota bulabilirsiniz.';
+      setStatus('loc','bad',m);showLocHelp(e.code);
     },{enableHighAccuracy:true,timeout:20000,maximumAge:30000});
 }
+function showLocHelp(code){
+  const ua=navigator.userAgent,ios=/iPhone|iPad|iPod/.test(ua),inApp=/Instagram|FBAN|FBAV|Line\/|WhatsApp|Telegram|Twitter|Claude/i.test(ua);
+  let t='';
+  if(inApp)t+='<p><b>Bu sayfa bir uygulamanın içinde açılmış.</b> Sağ üstteki menüden <b>“Tarayıcıda aç”</b> deyin; konum orada çalışır.</p>';
+  if(code===1){
+    t+=ios?'<b>iPhone:</b><ol><li>Ayarlar → Gizlilik ve Güvenlik → <b>Konum Servisleri</b>: açık olsun.</li><li>Aynı yerde <b>Safari Web Siteleri</b> → “Uygulamayı Kullanırken” seçin.</li><li>Safari’de adres çubuğundaki <b>aA</b> → Web Sitesi Ayarları → <b>Konum → İzin Ver</b>.</li><li>Sayfayı yenileyin veya aşağıdaki düğmeye basın.</li></ol>'
+      :'<b>Android (Chrome):</b><ol><li>Telefonda üstten aşağı çekin, <b>Konum</b> açık olsun.</li><li>Chrome’da adres çubuğunun solundaki <b>kilit / ayar</b> simgesine dokunun.</li><li><b>İzinler → Konum → İzin ver</b> seçin.</li><li>Olmazsa: Chrome ⋮ → Ayarlar → Site ayarları → Konum → bu siteyi “Engellendi”den çıkarın.</li><li>Sayfayı yenileyin veya aşağıdaki düğmeye basın.</li></ol>';
+  }else t+='<p>GPS’i açın, mümkünse açık alana çıkın ve tekrar deneyin.</p>';
+  $('helpText').innerHTML=t;$('locHelp').hidden=false;$('startOv').hidden=false;$('startBtn').hidden=true;
+  $('ovHint').textContent='';
+}
+$('locRetry').onclick=()=>{setStatus('loc','','Konum: tekrar deneniyor…');$('locHelp').hidden=true;$('startBtn').hidden=false;locStatus()};
+$('locSkip').onclick=()=>{$('startOv').hidden=true;unlockAudio();setTimeout(()=>$('to').focus(),100)};
 $('startBtn').onclick=()=>{
   unlockAudio();beep(1,900);
   try{const u=new SpeechSynthesisUtterance('Sesli uyarılar açık');u.lang='tr-TR';if(trVoice)u.voice=trVoice;if(OPT.voice&&!S.muted)speechSynthesis.speak(u)}catch(e){}
